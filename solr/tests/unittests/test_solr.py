@@ -173,6 +173,64 @@ class TestSolrInterface(TestCase):
         self.assertEqual(cleaned['fl'], u'id,bibcode,full,bar')
         self.assertEqual(cleaned['fq'], ['*:*', u'bibstem:apj', u'bibstem:apr'])
 
+    def _postprocess(self, docs, headers=None, highlighting=None):
+        import datetime
+        self.app.config['SOLR_SERVICE_DISALLOWED_HIGHLIGHTS_PUBLISHERS'] = ['ieee']
+        data = {'response': {'docs': docs}}
+        if highlighting is not None:
+            data['highlighting'] = highlighting
+        r = mock.Mock()
+        r.json.return_value = data
+        now = datetime.datetime.now(datetime.timezone.utc)
+        with self.app.test_request_context(headers=headers or {}):
+            SolrInterface().postprocess_response(r, now, now)
+        return data
+
+    @staticmethod
+    def _springer_docs():
+        return [
+            {'id': '1', 'publisher': 'Springer Nature', 'abstract': 'a'},
+            {'id': '2', 'publisher': ['IEEE', 'Springer-Verlag'], 'abstract': 'b'},
+            {'id': '3', 'publisher': 'Elsevier', 'abstract': 'c'},
+            {'publisher': 'IEEE', 'abstract': 'd'},
+            {'id': '5', 'abstract': 'e'},
+        ]
+
+    def test_springer_abstract_removed_for_api(self):
+        """
+        API traffic: abstracts of docs whose publisher contains 'springer' are removed,
+        even with IEEE docs, no 'highlighting' in the response and docs lacking 'id'
+        """
+        data = self._postprocess(self._springer_docs(), headers={'X-Access-Modality': 'api'})
+        docs = data['response']['docs']
+        self.assertNotIn('abstract', docs[0])
+        self.assertNotIn('abstract', docs[1])
+        self.assertEqual(data['access_modality'], 'api')
+        self.assertEqual(docs[2]['abstract'], 'c')
+        self.assertEqual(docs[3]['abstract'], 'd')
+        self.assertEqual(docs[4]['abstract'], 'e')
+
+    def test_springer_abstract_kept_for_non_api(self):
+        data = self._postprocess(self._springer_docs())
+        self.assertEqual([d['abstract'] for d in data['response']['docs']], ['a', 'b', 'c', 'd', 'e'])
+        self.assertIsNone(data['access_modality'])
+
+    def test_unhighlightable_publisher_highlights_stripped(self):
+        hl = {'1': {'body': ['<em>x</em>'], 'ack': ['<em>y</em>'], 'abstract': ['<em>z</em>']}}
+        data = self._postprocess([{'id': '1', 'publisher': 'IEEE', 'abstract': 'a'}], highlighting=hl)
+        self.assertEqual(data['highlighting']['1'], {'abstract': ['<em>z</em>']})
+
+    def test_publisher_requested_for_all_doc_handlers(self):
+        for key in SolrInterface.DOC_RETURNING_HANDLERS:
+            q = {'q': 'x', 'fl': 'id,abstract'}
+            SolrInterface().preprocess_request(key, q)
+            self.assertEqual(q['fl'], 'id,abstract,publisher', key)
+        self.assertEqual(len(SolrInterface.DOC_RETURNING_HANDLERS), 6)
+
+        q = {'q': 'x', 'fl': 'id,abstract'}
+        SolrInterface().preprocess_request('SOLR_SERVICE_TVRH_HANDLER', q)
+        self.assertEqual(q['fl'], 'id,abstract')
+
 
 class TestWebservices(TestCase):
 

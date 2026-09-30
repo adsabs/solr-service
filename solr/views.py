@@ -41,6 +41,12 @@ class SolrInterface(Resource):
     """Base class that responsible for forwarding a query to Solr"""
     handler = {'default': 'SOLR_SERVICE_URL', 'default_embedded_bigquery': 'SOLR_SERVICE_BIGQUERY_HANDLER'}
 
+    # Handler config keys (values of Search.handler) whose responses contain docs
+    DOC_RETURNING_HANDLERS = frozenset([
+        'SOLR_SERVICE_SEARCH_HANDLER', 'BOT_SOLR_SERVICE_SEARCH_HANDLER', 'ANONYMOUS_SOLR_SERVICE_SEARCH_HANDLER',
+        'SOLR_SERVICE_BIGQUERY_HANDLER', 'BOT_SOLR_SERVICE_BIGQUERY_HANDLER', 'ANONYMOUS_SOLR_SERVICE_BIGQUERY_HANDLER',
+    ])
+
     def __init__(self, *args, **kwargs):
         Resource.__init__(self, *args, **kwargs)
         self._host = None
@@ -121,10 +127,9 @@ class SolrInterface(Resource):
                 if injected_param not in query.keys():
                     query[injected_param] = value
 
-        unhighlightable_publishers = current_app.config.get('SOLR_SERVICE_DISALLOWED_HIGHLIGHTS_PUBLISHERS', [])
         default_fields = current_app.config.get('SOLR_SERVICE_DEFAULT_FIELDS', [])
 
-        if default_fields and handler == 'SOLR_SERVICE_SEARCH_HANDLER':
+        if (default_fields or query['fl']) and handler in self.DOC_RETURNING_HANDLERS:
             if 'fl' not in query:
                 query['fl'] = ",".join(default_fields)
 
@@ -135,10 +140,10 @@ class SolrInterface(Resource):
                 if 'hl.q' not in query:
                     query['hl.q'] = query['q']
 
-            if unhighlightable_publishers and 'hl' in query:
-                if 'publisher' not in query['fl']:
-                    query['fl'] = query['fl'] + ',publisher'
-                should_postprocess_response = True
+            # Always request publisher information for postprocessing
+            if 'publisher' not in query['fl']:
+                query['fl'] = query['fl'] + ',publisher'
+            should_postprocess_response = True
 
         boost_type_map = current_app.config.get('SOLR_SERVICE_BOOST_TYPES', dict())
         if boost_type_map and 'boostType' in query:
@@ -157,6 +162,10 @@ class SolrInterface(Resource):
 
     def postprocess_response(self, r: requests.Response, start_time: datetime.datetime, end_time: datetime.datetime) -> dict:
         response_data = r.json()
+        
+        access_modality = request.headers.get("X-Access-Modality", "").lower()
+        is_api_traffic = access_modality == "api"
+        
         unhighlightable_publishers = current_app.config.get('SOLR_SERVICE_DISALLOWED_HIGHLIGHTS_PUBLISHERS', [])
         unhighlightable_docs = []
 
@@ -164,18 +173,19 @@ class SolrInterface(Resource):
             if 'publisher' not in doc:
                 continue
 
-            if type(doc['publisher']) is list:
-                for publisher in doc['publisher']:
-                    if publisher.lower() in unhighlightable_publishers:
-                        unhighlightable_docs.append(doc['id'])
-                        break
-            else:
-                if doc['publisher'].lower() in unhighlightable_publishers:
-                    unhighlightable_docs.append(doc['id'])
+            publishers = doc['publisher'] if isinstance(doc['publisher'], list) else [doc['publisher']]
+            publishers = [p.lower() for p in publishers]
 
+            if 'id' in doc and any(p in unhighlightable_publishers for p in publishers):
+                unhighlightable_docs.append(doc['id'])
+
+            if is_api_traffic and any('springer' in p for p in publishers):
+                doc.pop('abstract', None)
+
+        highlighting = response_data.get('highlighting', {})
         for remove_doc in unhighlightable_docs:
-            if remove_doc in response_data['highlighting']:
-                doc_highlights = response_data['highlighting'][remove_doc]
+            if remove_doc in highlighting:
+                doc_highlights = highlighting[remove_doc]
 
                 for remove_key in ['body', 'ack']:
                     if remove_key in doc_highlights:
@@ -215,6 +225,7 @@ class SolrInterface(Resource):
                     session.commit()
 
         response_data['filtered'] = 'true'
+        response_data['access_modality'] = access_modality or None
 
         return response_data
 
