@@ -205,6 +205,7 @@ class TestSolrInterface(TestCase):
         docs = data['response']['docs']
         self.assertNotIn('abstract', docs[0])
         self.assertNotIn('abstract', docs[1])
+        self.assertEqual(data['access_modality'], 'api')
         self.assertEqual(docs[2]['abstract'], 'c')
         self.assertEqual(docs[3]['abstract'], 'd')
         self.assertEqual(docs[4]['abstract'], 'e')
@@ -212,6 +213,7 @@ class TestSolrInterface(TestCase):
     def test_springer_abstract_kept_for_non_api(self):
         data = self._postprocess(self._springer_docs())
         self.assertEqual([d['abstract'] for d in data['response']['docs']], ['a', 'b', 'c', 'd', 'e'])
+        self.assertIsNone(data['access_modality'])
 
     def test_unhighlightable_publisher_highlights_stripped(self):
         hl = {'1': {'body': ['<em>x</em>'], 'ack': ['<em>y</em>'], 'abstract': ['<em>z</em>']}}

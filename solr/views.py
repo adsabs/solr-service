@@ -163,7 +163,8 @@ class SolrInterface(Resource):
     def postprocess_response(self, r: requests.Response, start_time: datetime.datetime, end_time: datetime.datetime) -> dict:
         response_data = r.json()
         
-        is_api_traffic = request.headers.get("X-Access-Modality", "").lower() == "api"
+        access_modality = request.headers.get("X-Access-Modality", "").lower()
+        is_api_traffic = access_modality == "api"
         
         unhighlightable_publishers = current_app.config.get('SOLR_SERVICE_DISALLOWED_HIGHLIGHTS_PUBLISHERS', [])
         unhighlightable_docs = []
@@ -224,6 +225,7 @@ class SolrInterface(Resource):
                     session.commit()
 
         response_data['filtered'] = 'true'
+        response_data['access_modality'] = access_modality or None
 
         return response_data
 
