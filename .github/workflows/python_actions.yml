@@ -41,7 +41,6 @@ jobs:
             .mutation-env/bin/python --version
             uv pip freeze --python .mutation-env/bin/python
           } > artifacts/environment.txt
-          cp TESTING_PLAN.md artifacts/decision-record.md
       - name: Run offline tests and coverage gate
         id: tests
         run: |

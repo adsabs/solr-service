@@ -22,7 +22,7 @@ Set the Solr URL before starting the standalone service so all handler URLs use 
 SOLR_SERVICE_URL=http://localhost:8983/solr python cors.py
 ```
 
-Production uses Gunicorn (`wsgi.py`) behind the `adsws` gateway. Run `python -m pytest` for offline tests. See [TESTING_PLAN.md](TESTING_PLAN.md) for mutation testing and CI gates.
+Production uses Gunicorn (`wsgi.py`) behind the `adsws` gateway. Run `python -m pytest` for offline tests.
 
 ## Request policy
 
