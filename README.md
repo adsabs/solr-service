@@ -7,29 +7,28 @@ This service is a part of the ADS API. It is a tiny proxy in front of the SOLR.
 
 ## Development/Installation
 
-> [!IMPORTANT]  
-> To avoid installation headaches it's strongly suggested [that you use `uv`](https://docs.astral.sh/uv/), a fast and flexible alternative to `pip`. We still have some Python infrastructure that runs on Python 2, which can cause package installation errors that are difficult to resolve without excluding newer package versions.
+Use [uv](https://docs.astral.sh/uv/) 0.9.18 with Python 3.8.20 for the locked development environment:
 
-If you wish to install the service locally:
-
-  1. create a python virtual environment using uv: `uv venv -p 3.9 venv/`
-  2. activate the new virtual environment: `source venv/bin/activate` (or its Windows equivalent)
-  3. install dependencies, excluding newer versions of `setuptools` that break the installation:
-
+```sh
+uv venv --python 3.8.20 .venv
+source .venv/bin/activate
+uv pip sync --build-constraint build-constraints.txt test-requirements.lock
+uv pip check
 ```
-uv pip install --exclude-newer='2022-01-01' -r requirements.txt && uv pip install --exclude-newer='2022-01-01' -r dev-requirements.txt
-```
-  4. create a `solr/local_config.py` and point at your SOLR instance, example:
 
-```
-SOLR_SERVICE_URL='http://localhost:8983/solr'
-```
-  5. start the solr-service `python cors.py`
+Set the Solr URL before starting the standalone service so all handler URLs use the same origin:
 
+```sh
+SOLR_SERVICE_URL=http://localhost:8983/solr python cors.py
+```
 
-Note: normally, we run the `solr-service` using gunicorn (wsgi.py) behind the `adsws` gateway.
-In this case, we use `cors.py` to run the `solr-service` as a standalone service (without needing
-the ADS gateway).
+Production uses Gunicorn (`wsgi.py`) behind the `adsws` gateway. Run `python -m pytest` for offline tests. See [TESTING_PLAN.md](TESTING_PLAN.md) for mutation testing and CI gates.
+
+## Request policy
+
+Wildcard field requests exclude protected fields. Grants and filters apply only to the requested scope. Each upstream request uses its destination's `Host`.
+
+Highlight-processing failures return 502 rather than unredacted results. Malformed document references, invalid UIDs, and missing required upstream authentication return 400. Negative pagination values are clamped to zero. Uploads preserve repeated file fields.
 
 ## Specifying Limits
 
@@ -39,7 +38,7 @@ these entries are currently inserted manually
 INSERT INTO public.limits (uid, field, filter)
 VALUES (user_id, solr_field, filter);
 ```
-filter can be `*:*`.
+The `filter` can be `*:*`.
 
 ## End User Api Documentation
 

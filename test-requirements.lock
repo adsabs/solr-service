@@ -1,0 +1,37 @@
+-r requirements.txt
+-r dev-requirements.txt
+aniso8601==9.0.1
+attrs==21.4.0
+certifi==2021.10.8
+charset-normalizer==2.0.9
+click==8.0.3
+concurrentloghandler==0.9.1
+datetime==4.3
+execnet==1.9.0
+flask==1.1.2
+flask-discoverer==0.1.5
+flask-restful==0.3.8
+flask-sqlalchemy==2.4.4
+idna==3.3
+iniconfig==1.1.1
+itsdangerous==2.0.1
+jinja2==3.0.3
+mako==1.1.6
+markupsafe==2.0.1
+packaging==21.3
+pep8==1.7.1
+pluggy==0.13.1
+py==1.11.0
+pyparsing==3.0.6
+python-dateutil==2.8.2
+python-editor==1.0.4
+python-json-logger==2.0.1
+pytz==2021.3
+requests==2.26.0
+setuptools==57.5.0
+six==1.16.0
+sqlalchemy==1.3.20
+toml==0.10.2
+urllib3==1.26.7
+werkzeug==2.0.2
+zope-interface==5.4.0
