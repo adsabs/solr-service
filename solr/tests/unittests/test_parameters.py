@@ -6,7 +6,6 @@ import pytest
     [
         ({}, 10),
         ({"rows": "not-a-number"}, 10),
-        ({"rows": "-2"}, 0),
         ({"rows": "0"}, 0),
         ({"rows": ["2", "5"]}, 2),
         ({"rows": "1999"}, 1999),
@@ -50,7 +49,6 @@ def test_rows_use_deployment_default_and_cap(app, client, monty, rows, expected_
         ({"start": "invalid"}, 0, ["1", "2", "3", "4", "5"]),
         ({"start": ["2", "0"]}, 2, ["3", "4", "5"]),
         ({"start": "0"}, 0, ["1", "2", "3", "4", "5"]),
-        ({"start": "-4"}, 0, ["1", "2", "3", "4", "5"]),
         ({"start": "2", "rows": "2"}, 2, ["3", "4"]),
     ],
 )
@@ -74,7 +72,6 @@ def test_start_first_value_normalization_and_returned_page(
         ("3", "1999", "3", "1999"),
         ("3", "2000", "3", "2000"),
         ("3", "invalid", "3", "10"),
-        ("-1", "-1", "0", "0"),
         ("0", "0", "0", "0"),
     ],
 )
@@ -88,6 +85,28 @@ def test_nested_rows_are_bounded_and_use_first_value(
     assert response.status_code == 200
     assert monty.calls[0].form["cites.rows"] == [expected_nested_rows]
     assert monty.calls[0].form["rows"] == [expected_rows]
+
+
+@pytest.mark.parametrize("key", ["start", "rows", "cites.start", "cites.rows"])
+def test_negative_pagination_is_rejected_before_dispatch(client, monty, key):
+    response = client.get("/query", query_string={"q": "*:*", key: "-1"})
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]
+    assert not monty.calls
+
+
+@pytest.mark.parametrize("key", ["start", "rows"])
+def test_negative_bigquery_pagination_skips_source_lookup(client, monty, sources, key):
+    response = client.post(
+        "/bigquery",
+        json={"q": "docs(saved)", key: -1},
+        headers={"Authorization": "Bearer reader"},
+    )
+
+    assert response.status_code == 400
+    assert not sources.calls
+    assert not monty.calls
 
 
 def test_row_cap_cannot_be_bypassed_by_rate_limit_header(app, client, monty):

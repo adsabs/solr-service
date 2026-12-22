@@ -28,7 +28,9 @@ Production uses Gunicorn (`wsgi.py`) behind the `adsws` gateway. Run `python -m 
 
 Wildcard field requests exclude protected fields. Grants and filters apply only to the requested scope. Each upstream request uses its destination's `Host`.
 
-Highlight-processing failures return 502 rather than unredacted results. Malformed document references, invalid UIDs, and missing required upstream authentication return 400. Negative pagination values are clamped to zero. Uploads preserve repeated file fields.
+Highlight-processing failures return 502 rather than unredacted results. Malformed document references, invalid UIDs, and missing required upstream authentication return 400. Uploads preserve repeated file fields.
+
+Negative `start` or `rows` values return 400, including in subqueries. Zero is valid for both parameters.
 
 ## Specifying Limits
 

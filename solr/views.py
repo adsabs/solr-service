@@ -260,7 +260,7 @@ class SolrInterface(Resource):
         query['wt'] = 'json'
         query.setdefault('fl', 'id')
         query.setdefault('rows', config['SOLR_SERVICE_DEFAULT_ROWS'])
-        query['start'] = max(0, _safe_int(query.get('start'), default=0))
+        query.setdefault('start', 0)
 
         timeout = config.get('SOLR_SERVICE_TIME_ALLOWED_MS')
         if timeout and 'cursorMark' not in query:
@@ -279,9 +279,11 @@ class SolrInterface(Resource):
                 query[key] = ','.join(field for field in fields if not allowed or field in allowed)
             elif key == 'fl' or key.endswith('.fl'):
                 self._cleanup_fl(query, uid, key)
+            elif key == 'start' or key.endswith('.start'):
+                query[key] = _page_int(value, default=0)
             elif key == 'rows' or key.endswith('.rows'):
-                rows = _safe_int(value, default=config['SOLR_SERVICE_DEFAULT_ROWS'])
-                query[key] = max(0, min(rows, int(config['SOLR_SERVICE_MAX_ROWS'])))
+                rows = _page_int(value, default=config['SOLR_SERVICE_DEFAULT_ROWS'])
+                query[key] = min(rows, int(config['SOLR_SERVICE_MAX_ROWS']))
             elif 'hl.' in key and key.endswith('.snippets'):
                 query[key] = max(0, min(_safe_int(value, default=snippets), snippets))
             elif 'hl.' in key and key.endswith('.fragsize'):
@@ -518,6 +520,13 @@ class BigQuery(_RoutedSolrInterface):
         if request.is_json:
             query.update(request.json)
         return self._forward(query)
+
+
+def _page_int(value, default):
+    number = _safe_int(value, default)
+    if number < 0:
+        raise BadRequest()
+    return number
 
 
 def _safe_int(val, default):
