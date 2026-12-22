@@ -1,56 +1,92 @@
 name: Python CI actions
 
-on: [pull_request]
+on:
+  pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
-
+    outputs:
+      coverage: ${{ steps.tests.outcome }}
     steps:
-    - uses: actions/checkout@v2
-    - uses: actions/setup-python@v2
-      with:
-        python-version: 3.8
-
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade setuptools==58 pip==21
-        pip install -U -r requirements.txt
-        pip install -U -r dev-requirements.txt
-
-    - name: Test with pytest
-      run: |
-        py.test
-
-    - uses: actions/upload-artifact@v4
-      with:
-        include-hidden-files: True
-        name: coverage-solrservice
-        path: .coverage
-
+      - uses: actions/checkout@v4
+        with:
+          # PR checkout is the tested merge commit; retain its base as HEAD^.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.9.18
+      - name: Install frozen service dependencies
+        run: |
+          uv venv .venv --python 3.8.20
+          uv pip sync --python .venv/bin/python --build-constraint build-constraints.txt test-requirements.lock
+          uv pip check --python .venv/bin/python
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Create isolated mutation environment
+        run: |
+          uv venv .mutation-env --python 3.8.20
+          uv pip install --python .mutation-env/bin/python --build-constraint build-constraints.txt -r mutation-requirements.lock
+      - name: Record revision and environment
+        run: |
+          mkdir -p artifacts
+          git rev-parse HEAD > artifacts/revision.txt
+          {
+            .venv/bin/python --version
+            uv pip freeze --python .venv/bin/python
+            echo '--- mutation environment ---'
+            .mutation-env/bin/python --version
+            uv pip freeze --python .mutation-env/bin/python
+          } > artifacts/environment.txt
+      - name: Run offline tests and coverage gate
+        id: tests
+        run: |
+          .venv/bin/python -m pytest --junitxml=artifacts/pytest.xml
+          .venv/bin/python -m pytest -o addopts= scripts/
+          .venv/bin/python -m coverage json -o coverage.json
+          .venv/bin/python -m scripts.coverage_gate coverage.json
+          cp coverage.json artifacts/coverage.json
+      - name: Mutate changed production lines
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: .mutation-env/bin/python -m scripts.mutation_runner --jobs 4 --changed-since "$BASE_SHA"
+      - name: Full mutation run
+        if: github.event_name != 'pull_request'
+        run: .mutation-env/bin/python -m scripts.mutation_runner --jobs 4
+      - name: Gate full mutation results
+        if: github.event_name != 'pull_request'
+        run: .venv/bin/python -m scripts.mutation_gate artifacts/mutations.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          include-hidden-files: true
+          name: ci-solrservice
+          path: |
+            .coverage
+            artifacts/
+            coverage.json
 
   coveralls:
-
     needs: build
+    if: ${{ !cancelled() && needs.build.outputs.coverage == 'success' }}
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v2
-    - uses: actions/setup-python@v2
-      with:
-        python-version: 3.8
-
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade wheel setuptools pip
-        pip install coverage==5.2.1
-        pip install coveralls==2.2.0
-    - uses: actions/download-artifact@master
-      with:
-        name: coverage-solrservice
-
-    - name: Coveralls
-      run: coveralls
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.9.18
+      - name: Create separate Coveralls environment
+        run: |
+          uv venv .coveralls --python 3.8.20
+          uv pip install --python .coveralls/bin/python --build-constraint build-constraints.txt coverage==5.2.1 coveralls==2.2.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-solrservice
+      - name: Upload coverage to Coveralls
+        run: .coveralls/bin/coveralls
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,3 +1,3 @@
-git+https://github.com/adsabs/ADSMicroserviceUtils.git@v1.2.3
+adsmutils @ git+https://github.com/adsabs/ADSMicroserviceUtils.git@8fe07e82e6901b5d7e28c78f7f8281a383849ff3
 alembic==0.8.1
 future==0.18.2

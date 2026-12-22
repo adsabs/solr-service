@@ -2,3 +2,11 @@
 .idea
 python
 venv
+.venv
+.mutation-env
+artifacts/
+logs/
+.coverage
+.coverage.*
+coverage.json
+htmlcov/

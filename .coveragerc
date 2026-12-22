@@ -1,0 +1,13 @@
+[run]
+branch = True
+source =
+    config
+    solr
+omit =
+    */tests/*
+    */test_*.py
+    */*_test.py
+
+[report]
+show_missing = True
+skip_covered = False

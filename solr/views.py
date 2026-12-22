@@ -1,779 +1,538 @@
-from __future__ import absolute_import
-
 import datetime
+import json
 import re
+from urllib.parse import parse_qs
 
-from future import standard_library
-standard_library.install_aliases()
-from builtins import str
-from past.builtins import basestring
+import requests
 from flask import current_app, request
-from flask_restful import Resource
 from flask_discoverer import advertise
+from flask_restful import Resource
+from werkzeug.exceptions import BadRequest
+
+from .models import Limits, QueryLog
+
 try:
     from flask_login import current_user
 except ImportError:
-    # If solr service is not shipped with adsws, this will fail and it is ok
-    pass
-import json
-from .models import Limits, QueryLog
-from sqlalchemy import or_
-from werkzeug.datastructures import MultiDict
-from io import StringIO
-from io import BytesIO
-from urllib.parse import parse_qs
-from typing import List
+    current_user = None  # Standalone deployments run without adsws.
 
-import requests # Do not use current_app.client but requests, to avoid re-using
-                # connections from a pool which would make solr ingress nginx
-                # not set cookies with the affinity hash sroute
+
+_ALLOWLISTS = {
+    'hl.fl': 'SOLR_SERVICE_ALLOWED_HIGHLIGHTS_FIELDS',
+    'facet.field': 'SOLR_SERVICE_ALLOWED_FACET_FIELDS',
+    'facet.pivot': 'SOLR_SERVICE_ALLOWED_FACET_PIVOT',
+    'stats.field': 'SOLR_SERVICE_ALLOWED_STATS_FIELDS',
+    'sort': 'SOLR_SERVICE_ALLOWED_SORT_FIELDS',
+}
+_TRACE = 'X-Amzn-Trace-Id'
+_MATCH = re.compile(r'<em>[^>]*</em>', re.IGNORECASE)
+
 
 class StatusView(Resource):
     """Returns the status of this app"""
+
     scopes = []
-    rate_limit = [1000, 60*60*24]
+    rate_limit = [1000, 60 * 60 * 24]
     decorators = [advertise('scopes', 'rate_limit')]
 
     def get(self):
         return {'app': current_app.name, 'status': 'online'}, 200
 
-class SolrInterface(Resource):
-    """Base class that responsible for forwarding a query to Solr"""
-    handler = {'default': 'SOLR_SERVICE_URL', 'default_embedded_bigquery': 'SOLR_SERVICE_BIGQUERY_HANDLER'}
 
-    def __init__(self, *args, **kwargs):
-        Resource.__init__(self, *args, **kwargs)
-        self._host = None
-        self.internal_logging_params = {
-            'X-Amzn-Trace-Id': 'Root=-',
-        } # Pass to solr only for logging purposes, note that this will be returned back to the user by solr
+class SolrInterface(Resource):
+    handler: dict
 
     def get_handler_class(self):
-        return "default"
+        return 'default'
 
     def get(self):
-        query, headers = self.cleanup_solr_request(request.args.to_dict(flat=False))
+        return self._forward(request.args.to_dict(flat=False))
 
-        # trickery, we can accept docs() operator if it is part of form data
-        # I tried to search whether it is a valid move to send multipart
-        # data with GET request, but I didn't see anything suggesting it is
-        # not possible; web clients/servers are probably dropping it
-        # here is an example with curl; the first one will not contain the file
-
-        # curl 'http://httpbin.org/get?foo=bar' --form file=@/tmp/foo --trace-ascii /dev/stdout -X GET
-        # curl 'http://httpbin.org/post?foo=bar' --form file=@/tmp/foo --trace-ascii /dev/stdout -X POST
-
-        # so I *think* this should be safe...
-
-        handler_class = self.get_handler_class()
-        files = self.check_for_embedded_bigquery(query, request, headers, handler_class=handler_class)
-        if files and len(files): # must be directed to /bigquery
-            handler_class += '_embedded_bigquery'
-        handler = self.handler.get(handler_class, self.handler.get("default"))
-
-        should_postprocess_response = True
-        self.preprocess_request(handler, query)
-
+    def _forward(self, query):
+        is_post = request.method == 'POST'
         try:
-            current_user_id = current_user.get_id()
-        except:
-            # If solr service is not shipped with adsws, this will fail and it is ok
-            current_user_id = request.headers.get("X-api-uid", None)
+            role = self.get_handler_class()
+            headers = self.cleanup_solr_request(query)
+            files = self.check_for_embedded_bigquery(query)
+            if is_post and not files:
+                raise BadRequest()
+            if files and not is_post:
+                role += '_embedded_bigquery'
+                if role not in self.handler:
+                    raise BadRequest()
+        except BadRequest:
+            return json.dumps({'error': 'Malformed request'}), 400
 
-        current_app.logger.info("Dispatching 'POST' request to endpoint '{}' for user '{}'".format(current_app.config[self.handler[handler_class]], current_user_id or "anonymous"))
+        handler = self.handler[role]
+        self.preprocess_request(handler, query)
+        url = current_app.config[handler]
+        if files:
+            headers.pop('Content-Type', None)
+        body = {'params': query, 'files': files} if files else {'data': query}
 
-        start_time = datetime.datetime.now(datetime.timezone.utc)
-        if files and len(files): # must be directed to /bigquery
-            r = requests.post(
-                current_app.config[handler],
-                params=query,
-                headers=headers,
-                files=files,
-                cookies=SolrInterface.set_cookies(request),
-            )
-        else:
-            r = requests.post(
-                current_app.config[handler],
-                data=query,
-                headers=headers,
-                cookies=SolrInterface.set_cookies(request),
-            )
-        end_time = datetime.datetime.now(datetime.timezone.utc)
-        current_app.logger.info("Received response from from endpoint '{}' with status code '{}'".format(current_app.config[handler], r.status_code))
+        self._log_dispatch(url)
+        start = datetime.datetime.now(datetime.timezone.utc)
+        # A pooled connection can bypass ingress affinity cookie assignment.
+        response = requests.post(url, headers=headers, cookies=self.set_cookies(request), **body)
+        end = datetime.datetime.now(datetime.timezone.utc)
+        current_app.logger.info(
+            "Received response from endpoint '%s' with status code '%s'", url, response.status_code
+        )
+        return self._process_response(response, query, start, end, is_post)
 
-        # Run this if we've identified a need to alter the response from Solr
-        if should_postprocess_response and r.ok:
+    @staticmethod
+    def _log_dispatch(url):
+        uid = request.headers.get('X-api-uid')
+        if current_user is not None:
             try:
-                response_data = self.postprocess_response(r, start_time, end_time)
+                uid = current_user.get_id()
+            except (AttributeError, RuntimeError):
+                # Flask-Login may be installed without an active login manager.
+                pass
+        current_app.logger.info(
+            "Dispatching 'POST' request to endpoint '%s' for user '%s'", url, uid or 'anonymous'
+        )
 
-                return json.dumps(response_data), r.status_code, r.headers
-            except Exception as e:
-                current_app.logger.error(e)
+    def _process_response(self, response, query, start, end, is_post):
+        if not response.ok:
+            return response.text, response.status_code, response.headers
 
-        return r.text, r.status_code, r.headers
+        sensitive = 'hl' in query
+        try:
+            data = response.json()
+            if not isinstance(data, dict):
+                if sensitive:
+                    raise ValueError('Invalid highlight envelope')
+                return response.text, response.status_code, response.headers
 
-    def preprocess_request(self, handler: str, query) -> bool:
-        should_postprocess_response = False
+            if 'highlighting' in data:
+                sensitive = True
+                self._filter_highlights(data)
+            elif is_post or 'docs' not in data.get('response', {}):
+                return response.text, response.status_code, response.headers
 
-        if current_app.config.get("SOLR_INJECT_QUERY_PARAMS", {}):
-            injected_params = current_app.config.get("SOLR_INJECT_QUERY_PARAMS", {})
-            for injected_param, value in injected_params.items():
-                if injected_param not in query.keys():
-                    query[injected_param] = value
+            if not is_post and 'allocatedBytes' in data:
+                self._log_usage(data, start, end)
+            data['filtered'] = 'true'
+            return json.dumps(data), response.status_code, response.headers
+        except Exception as error:
+            current_app.logger.error(error)
+            if sensitive:
+                return json.dumps({'error': 'Unable to process highlighted response'}), 502
+            return response.text, response.status_code, response.headers
 
-        unhighlightable_publishers = current_app.config.get('SOLR_SERVICE_DISALLOWED_HIGHLIGHTS_PUBLISHERS', [])
-        default_fields = current_app.config.get('SOLR_SERVICE_DEFAULT_FIELDS', [])
+    def preprocess_request(self, handler: str, query) -> None:
+        config = current_app.config
+        for key, value in (config.get('SOLR_INJECT_QUERY_PARAMS') or {}).items():
+            query.setdefault(key, value)
 
-        if default_fields and handler == 'SOLR_SERVICE_SEARCH_HANDLER':
-            if 'fl' not in query:
-                query['fl'] = ",".join(default_fields)
+        defaults = config.get('SOLR_SERVICE_DEFAULT_FIELDS')
+        if defaults and handler == 'SOLR_SERVICE_SEARCH_HANDLER' and 'fl' not in query:
+            query['fl'] = ','.join(defaults)
 
-            # We now post-process highlights with a windowing function to restrict the total text returned
-            if 'hl' in query:
-                should_postprocess_response = True
+        if 'hl' in query and handler.endswith(('_SEARCH_HANDLER', '_BIGQUERY_HANDLER')):
+            # Redaction needs the document identity and publisher even for narrow projections.
+            fields = query['fl'].split(',')
+            for field in ('id', 'publisher'):
+                if field not in fields:
+                    fields.append(field)
+            query['fl'] = ','.join(fields)
+            if 'q' in query:
+                query.setdefault('hl.q', query['q'])
 
-                if 'hl.q' not in query:
-                    query['hl.q'] = query['q']
+        boosts = config.get('SOLR_SERVICE_BOOST_TYPES')
+        if boosts and 'boostType' in query:
+            names = query['boostType']
+            if not isinstance(names, list):
+                names = [names]
+            query.setdefault('defType', 'aqp')
+            query['boost'] = ' '.join(boosts[name] for name in names if name in boosts)
 
-            if unhighlightable_publishers and 'hl' in query:
-                if 'publisher' not in query['fl']:
-                    query['fl'] = query['fl'] + ',publisher'
-                should_postprocess_response = True
+    @staticmethod
+    def _log_usage(data, start, end):
+        query = data.get('responseHeader', {}).get('params', {}).get('q')
+        if not query:
+            return
+        allocated = data['allocatedBytes']
+        current_app.logger.info('Query: %s, Allocated Bytes: %s', query, allocated)
+        with current_app.session_scope() as session:
+            session.add(
+                QueryLog(
+                    timestamp=start,
+                    query=query,
+                    allocated_bytes=allocated,
+                    request_duration=end - start,
+                )
+            )
+            session.commit()
 
-        boost_type_map = current_app.config.get('SOLR_SERVICE_BOOST_TYPES', dict())
-        if boost_type_map and 'boostType' in query:
-            boost_types = []
-            if isinstance(query['boostType'], str):
-                boost_types = [query['boostType']]
-            elif isinstance(query['boostType'], list):
-                boost_types = query['boostType']
+    def _filter_highlights(self, data):
+        docs = data['response']['docs']
+        highlights = data['highlighting']
+        if not isinstance(docs, list) or not isinstance(highlights, dict):
+            raise ValueError('Invalid highlighted response')
 
-            if 'defType' not in query:
-                query['defType'] = 'aqp'
-            query['boost'] = " ".join([boost_type_map[boost_type] for boost_type in boost_types
-                                       if boost_type in boost_type_map])
+        blocked = current_app.config.get('SOLR_SERVICE_DISALLOWED_HIGHLIGHTS_PUBLISHERS', [])
+        ids = set()
+        for doc in docs:
+            doc_id = str(doc['id'])
+            ids.add(doc_id)
+            publishers = doc.get('publisher', [])
+            if not isinstance(publishers, list):
+                publishers = [publishers]
+            if any(name.lower() in blocked for name in publishers):
+                fields = highlights.get(doc_id, {})
+                for field in ('body', 'ack'):
+                    fields.pop(field, None)
 
-        return should_postprocess_response
+        # Never expose snippets we could not associate with a publisher policy.
+        limit = current_app.config.get('SOLR_SERVICE_MAX_FRAGSIZE', 200)
+        for doc_id, fields in highlights.items():
+            if doc_id not in ids:
+                raise ValueError('Unknown highlight document')
+            for field, snippets in fields.items():
+                if not isinstance(snippets, list):
+                    raise ValueError('Invalid highlight snippets')
+                fields[field] = [
+                    window
+                    for text in snippets
+                    for window in self.apply_highlight_window(text, limit)
+                ]
 
-    def postprocess_response(self, r: requests.Response, start_time: datetime.datetime, end_time: datetime.datetime) -> dict:
-        response_data = r.json()
-        unhighlightable_publishers = current_app.config.get('SOLR_SERVICE_DISALLOWED_HIGHLIGHTS_PUBLISHERS', [])
-        unhighlightable_docs = []
+    def apply_highlight_window(self, highlight_text: str, max_len: int):
+        # The publisher limit includes markup. Group only complete matches.
+        windows = []
+        start = end = None
+        for match in _MATCH.finditer(highlight_text):
+            if start is not None and match.end() - start > max_len:
+                windows.append((start, end))
+                start = None
+            if start is None:
+                start = match.start()
+            end = match.end()
+        if start is not None:
+            windows.append((start, end))
 
-        for doc in response_data['response']['docs']:
-            if 'publisher' not in doc:
+        snippets = []
+        for start, end in windows:
+            padding = max_len - (end - start)
+            if padding < 0:
                 continue
-
-            if type(doc['publisher']) is list:
-                for publisher in doc['publisher']:
-                    if publisher.lower() in unhighlightable_publishers:
-                        unhighlightable_docs.append(doc['id'])
-                        break
-            else:
-                if doc['publisher'].lower() in unhighlightable_publishers:
-                    unhighlightable_docs.append(doc['id'])
-
-        for remove_doc in unhighlightable_docs:
-            if remove_doc in response_data['highlighting']:
-                doc_highlights = response_data['highlighting'][remove_doc]
-
-                for remove_key in ['body', 'ack']:
-                    if remove_key in doc_highlights:
-                        del doc_highlights[remove_key]
-
-        if 'highlighting' in response_data:
-            max_frag = current_app.config.get('SOLR_SERVICE_MAX_FRAGSIZE', 200)
-            for doc_id in list(response_data['highlighting'].keys()):
-                current_highlights = response_data['highlighting'][doc_id]
-                new_highlights = dict()
-
-                for field in current_highlights.keys():
-                    new_highlights[field] = [
-                        windowed_highlight
-                        for highlight in current_highlights[field]
-                        for windowed_highlight in self.apply_highlight_window(highlight, max_frag)
-                    ]
-
-                response_data['highlighting'][doc_id] = new_highlights
-
-            for _, doc_highlights in response_data['highlighting'].items():
-                for field, highlights in list(doc_highlights.items()):
-                    doc_highlights[field] = [highlight for highlight in highlights
-                                             if highlight is not None and str(highlight).strip() != ""]
-
-        if 'allocatedBytes' in response_data:
-            query = response_data.get('responseHeader', {}).get('params', {}).get('q')
-            if query:
-                current_app.logger.info(f"Query: {query}, Allocated Bytes: {response_data['allocatedBytes']}")
-                with current_app.session_scope() as session:
-                    session.add(QueryLog(
-                        timestamp=start_time,
-                        query=query,
-                        allocated_bytes=response_data['allocatedBytes'],
-                        request_duration=end_time - start_time
-                    ))
-                    session.commit()
-
-        response_data['filtered'] = 'true'
-
-        return response_data
-
-    def apply_highlight_window(self, highlight_text: str, max_len: int) -> List[str]:
-        highlight_pattern = re.compile(r'<em>[^>]*</em>', re.IGNORECASE)
-
-        matches = list(re.finditer(highlight_pattern, highlight_text))
-        if not matches:
-            return []
-
-        # Greedily group consecutive matches that fit within a single max_len window
-        groups = []
-        current_group = [matches[0]]
-        for match in matches[1:]:
-            if match.end() - current_group[0].start() <= max_len:
-                current_group.append(match)
-            else:
-                groups.append(current_group)
-                current_group = [match]
-        groups.append(current_group)
-
-        windowed_snippets = []
-        text_len = len(highlight_text)
-
-        for group in groups:
-            group_start = group[0].start()
-            group_end = group[-1].end()
-            extent = group_end - group_start
-
-            if extent > max_len:
-                continue
-
-            remaining = max_len - extent
-            pad_before = remaining // 2
-            pad_after = remaining - pad_before
-
-            win_start = group_start - pad_before
-            win_end = group_end + pad_after
-
-            # Redistribute unused padding at text boundaries
-            if win_start < 0:
-                win_end = min(text_len, win_end - win_start)
-                win_start = 0
-            if win_end > text_len:
-                win_start = max(0, win_start - (win_end - text_len))
-                win_end = text_len
-
-            windowed_snippets.append(highlight_text[win_start:win_end])
-
-        return windowed_snippets
+            left = max(0, min(start - padding // 2, len(highlight_text) - max_len))
+            snippets.append(highlight_text[left : left + max_len])
+        return snippets
 
     @staticmethod
     def set_cookies(request):
-        """
-        Picks out the cookies from the current flask.request context with
-        a name in `SOLR_SERVICE_FORWARDED_COOKIES`
-        :param request: current flask.request
-        :return: the single cookie with the cookie_name or None
-        :rtype dict or None
-        """
-        cookie_names = current_app.config.get('SOLR_SERVICE_FORWARDED_COOKIES', {})
-        cookie = {}
-        for cookie_name in cookie_names:
-            value = request.cookies.get(cookie_name, None)
-            if value:
-                cookie[cookie_name] = value
-        if cookie:
-            return cookie
-        else:
-            return None
+        names = current_app.config.get('SOLR_SERVICE_FORWARDED_COOKIES', ())
+        return {key: request.cookies[key] for key in names if request.cookies.get(key)}
 
-    def apply_protective_filters(self, payload, user_id, protected_fields, key):
-        """
-        Adds filters to the query that should limit results to conditions
-        that are associted with the user_id+protected_field. If a field is
-        not found in the db of limits, it will not be returned to the user
-
-        :param payload: raw request payload
-        :param user_id: string, user id as known to ADS API
-        :param protected_fields: list of strings, fields
-        :param key: string, name of the field we are currently processing
-            (typically 'fl', but could be 'anything.fl' when dealing
-            with subrequests)
-        """
-        fl = payload.get(key, 'id')
-        if key == 'fl':
-            fq = payload.get('fq', [])
-            fq_key = 'fq'
-        else:
-            prefix = key.rsplit('.', 1)[0]
-            fq_key = '%s.fq' % (prefix)
-            fq = payload.get(fq_key, [])
-
-
-        if not isinstance(fq, list):
-            fq = [fq]
-
-        payload[fq_key] = fq
+    @staticmethod
+    def apply_protective_filters(query, uid, protected, key):
+        # A subquery grant must restrict only that subquery's result set.
+        fq = key[:-2] + 'fq'
+        filters = query.get(fq, [])
+        if not isinstance(filters, list):
+            filters = [filters]
 
         with current_app.session_scope() as session:
-            for f in session.query(Limits).filter(Limits.uid==user_id, or_(Limits.field==x for x in protected_fields)).all():
-                if f.filter:
-                    fl = u'{0},{1}'.format(fl, f.field)
-                    fq.append(str(f.filter))
-                    payload['fl'] = fl
-            session.commit()
+            grants = session.query(Limits).filter(Limits.uid == uid, Limits.field.in_(protected))
+            for grant in grants:
+                if grant.filter:
+                    query[key] += ',' + grant.field
+                    filters.append(grant.filter)
+                    query[fq] = filters
 
-    def cleanup_solr_request(self, payload, user_id=None, handler_class="default"):
-        """
-        Sanitizes a request before it is passed to solr
+    def cleanup_solr_request(self, query):
+        config = current_app.config
+        uid = request.headers.get('X-Adsws-Uid', 'default')
+        if uid == 'default':
+            uid = request.headers.get('X-api-uid', 'default')
+        content_type = request.content_type or ''
+        if 'big-query' not in content_type:
+            content_type = 'application/x-www-form-urlencoded'
+        headers = {'Content-Type': content_type}
 
-        :param payload: dict, raw request payload. Warning: we'll
-            modify the dictionary directly
-        :kwarg user_id: string, identifying the user
+        # Solr log parsers expect the trace field even when the gateway omitted it.
+        if _TRACE in request.headers:
+            headers[_TRACE] = request.headers[_TRACE]
+        query['internal_logging_params'] = f"{_TRACE}={headers.get(_TRACE, 'Root=-')}"
+        query['wt'] = 'json'
+        query.setdefault('fl', 'id')
+        query.setdefault('rows', config['SOLR_SERVICE_DEFAULT_ROWS'])
+        query.setdefault('start', 0)
 
-        :return: tuple - (sanitized payload, headers for solr)
-        """
+        timeout = config.get('SOLR_SERVICE_TIME_ALLOWED_MS')
+        if timeout and 'cursorMark' not in query:
+            query['timeAllowed'] = timeout
 
-        if not user_id:
-            user_id = request.headers.get('X-Adsws-Uid', 'default')
-            if user_id == 'default':
-                user_id = request.headers.get('X-api-uid', 'default')
+        snippets = config.get('SOLR_SERVICE_MAX_SNIPPETS', 4)
+        fragment = config.get('SOLR_SERVICE_MAX_FRAGSIZE', 200) * 4
+        if 'hl' in query:
+            query.setdefault('hl.maxHighlightCharacters', fragment)
 
-        headers = {}
-        _h = request.headers.get('Content-Type', 'application/x-www-form-urlencoded')
-        if 'big-query' not in _h: # only let big-query headers pass unmolested
-            _h = 'application/x-www-form-urlencoded'
-        headers['Content-Type'] =  _h
+        # Grants may add a filter while we iterate.
+        for key, value in list(query.items()):
+            if key in _ALLOWLISTS:
+                allowed = config.get(_ALLOWLISTS[key])
+                fields = self._fields(value)
+                query[key] = ','.join(field for field in fields if not allowed or field in allowed)
+            elif key == 'fl' or key.endswith('.fl'):
+                self._cleanup_fl(query, uid, key)
+            elif key == 'start' or key.endswith('.start'):
+                query[key] = _page_int(value, default=0)
+            elif key == 'rows' or key.endswith('.rows'):
+                rows = _page_int(value, default=config['SOLR_SERVICE_DEFAULT_ROWS'])
+                query[key] = min(rows, int(config['SOLR_SERVICE_MAX_ROWS']))
+            elif 'hl.' in key and key.endswith('.snippets'):
+                query[key] = max(0, min(_safe_int(value, default=snippets), snippets))
+            elif 'hl.' in key and key.endswith('.fragsize'):
+                # Zero asks Solr to return the entire field.
+                query[key] = max(1, min(_safe_int(value, default=fragment), fragment))
+        return headers
 
-        # trace id, Host, token header are important for proper routing/logging
-        handler = self.handler.get(handler_class, self.handler.get("default", "-"))
-        headers['Host'] = self.get_host(current_app.config.get(handler))
-        internal_logging = []
-        for internal_param, default in self.internal_logging_params.items():
-            if internal_param in request.headers:
-                internal_logging.append("{}={}".format(internal_param, request.headers[internal_param]))
-                headers[internal_param] = request.headers[internal_param]
-            else:
-                # Make sure solr always reports the parameter to facilitate regex logging parsing
-                internal_logging.append("{}={}".format(internal_param, default))
+    @staticmethod
+    def _fields(value):
+        values = value if isinstance(value, list) else [value]
+        return [field.strip().lower() for item in values for field in item.split(',')]
 
-        payload['internal_logging_params'] = ";".join(internal_logging)
-        payload['wt'] = 'json'
+    def _cleanup_fl(self, query, uid, key):
+        fields = self._fields(query[key])
+        denied = current_app.config.get('SOLR_SERVICE_DISALLOWED_FIELDS') or ()
+        protected = [field for field in fields if field in denied]
+        public = [field for field in fields if field != '*' and field not in denied]
+        if not public and '*' in fields:
+            allowed = current_app.config.get('SOLR_SERVICE_ALLOWED_FIELDS', [])
+            public = [field for field in allowed if field not in denied]
 
+        query[key] = ','.join(public) or 'id'
+        if protected:
+            self.apply_protective_filters(query, uid, protected, key)
 
-        # Ensure there is a single rows
-        if 'rows' not in payload:
-            payload['rows'] = current_app.config.get('SOLR_SERVICE_DEFAULT_ROWS', 10)
+    @staticmethod
+    def _extract_docs_values(text):
+        for fragment in text.split('docs(')[1:]:
+            value, separator, _ = fragment.partition(')')
+            if not separator or not value.strip():
+                raise BadRequest()
+            yield value
 
-        # Ensure there is a single start value
-        start = 0
-        if 'start' in payload:
-            start = _safe_int(payload['start'], default=0)
-        payload['start'] = start
+    def check_for_embedded_bigquery(self, params):
+        streams = {}
+        for key, value in params.items():
+            if key not in ('q', 'fq') and not key.endswith(('.q', '.fq')):
+                continue
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for query in values:
+                if isinstance(query, str) and 'docs(' in query:
+                    for stream in self._extract_docs_values(query):
+                        streams.setdefault(stream, None)
 
-        # Ensure there is one fl value
-        if 'fl' not in payload:
-            payload['fl'] = 'id'
-
-        # Amount of time, in milliseconds, allowed for a search to complete (incompatible with cursorMark)
-        # - This value is only checked at the time of: Query Expansion, and Document collection
-        if 'cursorMark' not in payload:
-            time_allowed = current_app.config.get('SOLR_SERVICE_TIME_ALLOWED_MS')
-            if time_allowed:
-                payload['timeAllowed'] = time_allowed
-
-        max_hl = current_app.config.get('SOLR_SERVICE_MAX_SNIPPETS', 4)
-        max_frag = current_app.config.get('SOLR_SERVICE_MAX_FRAGSIZE', 200)*4
-
-        # Highlight queries need to be limited per publisher agreements,
-        # so inject the limit terms if they don't exist.
-        if 'hl' in payload:
-            if 'hl.maxHighlightCharacters' not in payload:
-                payload['hl.maxHighlightCharacters'] = max_frag
-
-        for k,v in list(payload.items()):
-            if 'hl.' in k:
-                if '.snippets' in k:
-                    payload[k] = max(0, min(_safe_int(v, default=max_hl), max_hl))
-                elif '.fragsize' in k:
-                    payload[k] = max(1, min(_safe_int(v, default=max_frag), max_frag)) #0 would return whole field
-            if k == 'hl.fl':
-                self._cleanup_fields(payload, k, current_app.config.get('SOLR_SERVICE_ALLOWED_HIGHLIGHTS_FIELDS'))
-            if k == 'fl' or ('.fl' in k and k != 'hl.fl'):
-                self._cleanup_fl(payload, user_id, k)
-            if k == 'rows' or '.rows' in k:
-                self._cleanup_rows(payload, user_id, k)
-            if k == 'facet.field':
-                self._cleanup_fields(payload, k, current_app.config.get('SOLR_SERVICE_ALLOWED_FACET_FIELDS'))
-            if k == 'facet.pivot':
-                self._cleanup_fields(payload, k, current_app.config.get('SOLR_SERVICE_ALLOWED_FACET_PIVOT'))
-            if k == 'stats.field':
-                self._cleanup_fields(payload, k, current_app.config.get('SOLR_SERVICE_ALLOWED_STATS_FIELDS'))
-            if k == 'sort':
-                self._cleanup_fields(payload, k, current_app.config.get('SOLR_SERVICE_ALLOWED_SORT_FIELDS'))
-
-        return payload, headers
-
-    def _cleanup_fields(self, payload, key, allowed_fields):
-        """ Only allow certain fields """
-        values = payload[key]
-        if not isinstance(values, list):
-            values = [values]
-
-        fields = []
-        for y in values:
-            fields.extend([i.strip().lower() for i in y.split(',')])
-
-        if allowed_fields:
-            fields = [x for x in fields if x in allowed_fields]
-
-        payload[key] = ','.join(fields)
-
-
-    def _cleanup_rows(self, payload, user_id, key):
-        """Ensure rows does not bypass the max rows limit"""
-        value = payload[key]
-        default_rows = current_app.config.get('SOLR_SERVICE_DEFAULT_ROWS', 10)
-        max_rows = int(current_app.config.get('SOLR_SERVICE_MAX_ROWS', 100))
-        payload[key] = min(_safe_int(value, default=default_rows), max_rows)
-
-    def _cleanup_fl(self, payload, user_id, key):
-
-        values = payload[key]
-
-        if not isinstance(values, list):
-            values = [values]
-
-        fields = []
-        for y in values:
-            fields.extend([i.strip().lower() for i in y.split(',')])
-
-        disallowed = current_app.config.get(
-            'SOLR_SERVICE_DISALLOWED_FIELDS'
-        )
-
-        protected_fields = []
-        if disallowed:
-            protected_fields = [x for x in fields if x in disallowed]
-            fields = [x for x in fields if x not in disallowed]
-
-        if len(fields) == 0:
-            fields.append('id')
-
-        while '*' in fields:
-            fields.pop(fields.index('*'))
-
-        if len(fields) == 0:
-            fields = current_app.config.get('SOLR_SERVICE_ALLOWED_FIELDS')
-
-        payload[key] = ','.join(fields)
-
-        if len(protected_fields) > 0:
-            self.apply_protective_filters(payload, user_id, protected_fields, key)
-
-
-    def get_host(self, url):
-        """Just extracts the host from the url."""
-        return self._host or self._get_host(url)
-
-    def _get_host(self, url):
-        parts = url.split('/')
-        if 'http' in parts[0].lower():
-            self._host = parts[2]
-        else:
-            self._host = parts[0]
-        return self._host
-
-    def _extract_docs_values(self, input):
-        out = []
-        i = 0
-        while input.find('docs(', i) > -1:
-            i = input.index('docs(', i) + 5
-            j = i
-            while input[j] != ')' and j < len(input):
-                j += 1
-            out.append(input[i:j])
-            i = j + 1
-        return out
-
-    def check_for_embedded_bigquery(self, params, request, headers, handler_class="default"):
-        """Checks for the presence of docs() query any where inside
-        the query parameters; if present - we'll verify/update
-        the query with data.
-
-        This function can also be used to process bigquery request
-        (i.e. no docs() operator is present)
-        """
-        streams = set()
-        for k,v in params.items():
-            if 'q' in k: # well, i was lying - we'll only check params that *could* be a query
-                if isinstance(v, basestring):
-                    if 'docs(' in v:
-                        streams.update(self._extract_docs_values(v))
-                else:
-                    for x in v:
-                        if 'docs(' in x:
-                            streams.update(self._extract_docs_values(x))
-
-        # old-hack, bigquery can be passed without specifying 'fq' parameter
-        # we need to detect that situation and fill in the missing detail
-        # this is only accepted if the data was passed in request.data
-        # if user tried to send the data with anonymous request.fiel stream
-        # they must set the appropriate headers
-        if request.data and isinstance(request.data, basestring) and len(request.data) > 0:
+        # Preserve the legacy raw bitset upload, but never interpret a JSON
+        # request body as CSV.
+        raw_data = request.data
+        if raw_data and not request.is_json and isinstance(raw_data, (str, bytes)):
             if 'fq' not in params:
-                params['fq'] = [u'{!bitset}']
-            elif isinstance(params['fq'], str) and '{!bitset}' not in params['fq']:
-                params['fq'] += u' {!bitset}'
-            elif isinstance(params['fq'], list) and len([x for x in params['fq'] if '!bitset' in x]) == 0:
-                params['fq'].append(u'{!bitset}')
+                params['fq'] = ['{!bitset}']
+            elif isinstance(params['fq'], list) and not any('!bitset' in x for x in params['fq']):
+                params['fq'].append('{!bitset}')
 
-            # we'll package request.data into files
-            streams.add('old-bad-behaviour')
-            params['old-bad-behaviour'] = request.data
+            streams.setdefault('old-bad-behaviour', None)
+            params['old-bad-behaviour'] = raw_data
 
+        return self._get_stream_data(params, streams, request)
 
-        # what is left is missing and we need to fill in the gaps
-        files = self._get_stream_data(params, list(streams), request, handler_class=handler_class)
+    @staticmethod
+    def _is_policy_parameter(name):
+        # An inline stream is removed from the query, so it cannot double as a grant or limit.
+        leaf = name.rsplit('.', 1)[-1]
+        return name in _ALLOWLISTS or leaf in {
+            'q',
+            'fq',
+            'fl',
+            'rows',
+            'start',
+            'wt',
+            'timeAllowed',
+            'cursorMark',
+            'hl',
+            'snippets',
+            'fragsize',
+            'maxHighlightCharacters',
+            'internal_logging_params',
+        }
 
-        # let requests library pick the appropriate ctype
-        if len(files):
-            del headers['Content-Type']
+    def _get_stream_data(self, params, streams, request):
+        remaining = []
+        out = []
 
-        return files
+        for stream_name in streams:
+            if stream_name in params:
+                if self._is_policy_parameter(stream_name):
+                    raise BadRequest()
+                value = params.pop(stream_name)
+                if isinstance(value, (list, tuple)):
+                    if not value:
+                        raise BadRequest()
+                    value = value[0]
+                if value is None or value == '':
+                    raise BadRequest()
+                out.append((stream_name, (stream_name, value, 'big-query/csv')))
+            elif stream_name not in request.files:
+                remaining.append(stream_name)
 
-    def _get_stream_data(self, params, streams, request, handler_class="default"):
-        # TODO: it seems natural that this functionality could live inside
-        # myads; there we'd be not forced to query a remote service; however
-        # I fear that is not really what people are asking for - they just
-        # want any/all queries to work when we say foo AND docs(barxxxx)
-
-        out = {}
-
-        # must verify the input is not supplied and should be loaded
-        for sn in streams:
-            if sn in params: # it can be in the parameters, which is OK...
-                x = params[sn]
-                if isinstance(x, list) and len(x) > 0:
-                    x = x[0]
-                out[sn] = (sn, x, 'big-query/csv')
-                streams.remove(sn)
-                del params[sn]
-            elif request.data and not isinstance(request.data, basestring) and sn in request.data: # if data is a dict...
-                x = request.data[sn]
-                if isinstance(x, list) and len(x) > 0:
-                    x = x[0]
-                out[sn] = (sn, x, 'big-query/csv')
-                streams.remove(sn)
-            elif request.files and sn in request.files:
-                f = request.files[sn]
-                out[sn] = (f.name, f.stream, f.mimetype)
-                streams.remove(sn)
-
-
-        for s in streams:
-            if '/' in s:
-                prefix, value = s.split('/', 1)
-            else:
-                prefix = ''
-                value = s
-
-            new_headers = {'Authorization': request.headers['Authorization']}
-            if 'X-Forwarded-Authorization' in request.headers:
-                new_headers['X-Forwarded-Authorization'] = request.headers['X-Forwarded-Authorization']
-            # trace id, Host, token header are important for proper routing/logging
-            handler = self.handler.get(handler_class, self.handler.get("default", "-"))
-            new_headers['Host'] = self.get_host(current_app.config.get(handler))
-            for internal_param in self.internal_logging_params.keys():
-                if internal_param in request.headers:
-                    new_headers[internal_param] = request.headers[internal_param]
-
-            docs = None
-
+        if remaining:
+            source_headers = self._source_headers(request)
+        for stream in remaining:
+            prefix, value = stream.split('/', 1) if '/' in stream else ('', stream)
             if prefix == 'library':
-                q = self._harvest_library(value, new_headers)
-                docs = 'bibcode\n' + '\n'.join(q['documents'])
-
+                if not value:
+                    raise BadRequest()
+                docs = self._library_stream(value, source_headers)
             else:
-                r = current_app.client.get(current_app.config['VAULT_ENDPOINT'] + '/' + value,
-                                           headers=new_headers)
-                r.raise_for_status()
+                docs = self._vault_stream(value, source_headers)
+            out.append((stream, (stream, docs, 'big-query/csv')))
 
-                # json serialized dictionary with two keys, 'query' and 'bigquery'
-                # their values are strings (for query urlencoded parameters)
-                q = json.loads(r.json()['query'])
-                try:
-                    params = parse_qs(q['query'])
-                except:
-                    params = {}
-
-                if value in params: # it is encoded in parameters
-                    docs = params[value]
-                    if isinstance(docs, list): # urlparsing can do that
-                        docs = docs[0]
-                elif 'bigquery' in q and q['bigquery']: # this query has a bigquery, so it must be that
-                    docs = q['bigquery']
-                else:
-                    raise Exception('Query relies on {} however such queryid is not available via API'.format(s))
-
-            out[s] = (s, docs, "big-query/csv")
-
-        # copy over remaining files
-        for k,v in request.files.items():
-            if k not in out:
-                out[k] = (v.name, v.stream, v.mimetype)
+        # Montysolr uses the field name as the filename, including repeated parts.
+        for field_name, uploaded in request.files.items(multi=True):
+            out.append((field_name, (field_name, uploaded.stream, uploaded.mimetype)))
         return out
 
-    def _harvest_library(self, library_id, headers):
-        """I looked inside the impl of the biblib/libraries
-        and unfortunately it is quite expensive; not only does
-        it make (automatic) bigquery to verify bibcodes with
-        every request; it also loads *every time* set of all
-        bibcodes, even if it only returns section of it -
-        we would really do better if there existed an endpoint
-        that just returns all bibcodes saved in the library"""
+    def _source_headers(self, request):
+        headers = {}
+        authorization = request.headers.get('Authorization')
+        if not authorization:
+            raise BadRequest()
+        headers['Authorization'] = authorization
+        forwarded = request.headers.get('X-Forwarded-Authorization')
+        if forwarded:
+            headers['X-Forwarded-Authorization'] = forwarded
+        if _TRACE in request.headers:
+            headers[_TRACE] = request.headers[_TRACE]
+        return headers
 
+    def _vault_stream(self, value, headers):
+        r = current_app.client.get(
+            current_app.config['VAULT_ENDPOINT'] + '/' + value, headers=headers
+        )
+        r.raise_for_status()
+        query = json.loads(r.json()['query'])
+        try:
+            params = parse_qs(query['query'])
+        except (KeyError, TypeError, ValueError):
+            params = {}
+        if value in params:
+            return params[value][0]
+        if query.get('bigquery'):
+            return query['bigquery']
+        raise BadRequest()
 
-        maxr = current_app.config.get('BIBLIB_MAX_ROWS', 2000)
-        params = {'rows': maxr, 'start': 0}
-        out = {'documents': set(), 'library': library_id}
+    def _library_stream(self, library_id, headers):
+        url = current_app.config['LIBRARY_ENDPOINT'] + '/' + library_id
+        size = current_app.config.get('BIBLIB_MAX_ROWS', 2000)
+        params = {'rows': size, 'start': 0}
+        documents = set()
         while True:
-            r = current_app.client.get(current_app.config['LIBRARY_ENDPOINT'] + '/' + library_id,
-                                       params=params,
-                                       headers=headers)
-            r.raise_for_status()
+            response = current_app.client.get(url, params=params, headers=headers)
+            response.raise_for_status()
+            page = response.json()
+            before = len(documents)
+            documents.update(page['documents'])
+            total = page['metadata'].get('num_documents')
 
-            q = r.json()
-            oldcount = len(out['documents'])
-            out['documents'].update(q['documents'])
-            out['metadata'] = q['metadata']
-
-            # all of these conditions because biblib doesn't guarantee stable sort order, sigh...
-            if 'num_documents' in out['metadata'] and out['metadata']['num_documents'] <= len(out['documents']) or \
-                len(q['documents']) < maxr or \
-                oldcount == len(out['documents']) or \
-                len(q['documents']) == 0:
+            # BibLib's unstable ordering may repeat an entire page.
+            if (
+                len(documents) == before
+                or len(page['documents']) < size
+                or (total is not None and len(documents) >= total)
+            ):
                 break
-
-            params['start'] = params['start'] + maxr
-
-        return out
+            params['start'] += size
+        return 'bibcode\n' + '\n'.join(documents)
 
 
 class Tvrh(SolrInterface):
     """Exposes the solr term-vector histogram endpoint"""
+
     scopes = []
-    rate_limit = [500, 60*60*24]
+    rate_limit = [500, 60 * 60 * 24]
     decorators = [advertise('scopes', 'rate_limit')]
     handler = {'default': 'SOLR_SERVICE_TVRH_HANDLER'}
 
-class Search(SolrInterface):
-    """Exposes the solr select endpoint"""
-    scopes = []
-    rate_limit = [5000, 60*60*24]
-    decorators = [advertise('scopes', 'rate_limit')]
-    handler = {'default': 'SOLR_SERVICE_SEARCH_HANDLER',
-               'default_embedded_bigquery': 'SOLR_SERVICE_BIGQUERY_HANDLER',
-               'bot': 'BOT_SOLR_SERVICE_SEARCH_HANDLER',
-               'bot_embedded_bigquery': 'BOT_SOLR_SERVICE_BIGQUERY_HANDLER',
-               'anonymous': 'ANONYMOUS_SOLR_SERVICE_SEARCH_HANDLER',
-               'anonymous_embedded_bigquery': 'ANONYMOUS_SOLR_SERVICE_BIGQUERY_HANDLER'}
 
+class _RoutedSolrInterface(SolrInterface):
     def get_handler_class(self):
-        """Identify bot requests based on their authentication token"""
-        forwarded_authorization = request.headers.get('X-Forwarded-Authorization', [])
-        if forwarded_authorization and len(forwarded_authorization) > 7:
-            request_token = forwarded_authorization[7:]
-        else:
-            request_token = request.headers.get('Authorization', [])[7:]
-        if request_token in current_app.config.get('BOT_TOKENS', []):
-            return "bot"
-        elif int(request.headers.get("X-api-uid", 0)) == 1:
-            return "anonymous"
-        else:
-            return "default"
+        try:
+            uid = int(request.headers.get('X-api-uid', '0'))
+        except ValueError:
+            raise BadRequest()
+
+        forwarded = request.headers.get('X-Forwarded-Authorization', '')
+        auth = forwarded if len(forwarded) > 7 else request.headers.get('Authorization', '')
+        if auth[7:] in current_app.config['BOT_TOKENS']:
+            return 'bot'
+        return 'anonymous' if uid == 1 else 'default'
+
+
+class Search(_RoutedSolrInterface):
+    """Exposes the solr select endpoint"""
+
+    scopes = []
+    rate_limit = [5000, 60 * 60 * 24]
+    decorators = [advertise('scopes', 'rate_limit')]
+    handler = {
+        'default': 'SOLR_SERVICE_SEARCH_HANDLER',
+        'default_embedded_bigquery': 'SOLR_SERVICE_BIGQUERY_HANDLER',
+        'bot': 'BOT_SOLR_SERVICE_SEARCH_HANDLER',
+        'bot_embedded_bigquery': 'BOT_SOLR_SERVICE_BIGQUERY_HANDLER',
+        'anonymous': 'ANONYMOUS_SOLR_SERVICE_SEARCH_HANDLER',
+        'anonymous_embedded_bigquery': 'ANONYMOUS_SOLR_SERVICE_BIGQUERY_HANDLER',
+    }
+
 
 class Qtree(SolrInterface):
     """Exposes the qtree endpoint"""
+
     scopes = []
-    rate_limit = [500, 60*60*24]
+    rate_limit = [500, 60 * 60 * 24]
     decorators = [advertise('scopes', 'rate_limit')]
     handler = {'default': 'SOLR_SERVICE_QTREE_HANDLER'}
 
 
-class BigQuery(SolrInterface):
+class BigQuery(_RoutedSolrInterface):
     """Exposes the bigquery endpoint"""
-    scopes = ['api']
-    rate_limit = [100, 60*60*24]
-    decorators = [advertise('scopes', 'rate_limit')]
-    handler = {'default': 'SOLR_SERVICE_BIGQUERY_HANDLER',
-               'default_embedded_bigquery': 'SOLR_SERVICE_BIGQUERY_HANDLER',
-               'bot': 'BOT_SOLR_SERVICE_BIGQUERY_HANDLER',
-               'bot_embedded_bigquery': 'BOT_SOLR_SERVICE_BIGQUERY_HANDLER',
-               'anonymous': 'ANONYMOUS_SOLR_SERVICE_BIGQUERY_HANDLER',
-               'anonymous_embedded_bigquery': 'ANONYMOUS_SOLR_SERVICE_BIGQUERY_HANDLER'}
 
-    def get_handler_class(self):
-        """Identify bot requests based on their authentication token"""
-        forwarded_authorization = request.headers.get('X-Forwarded-Authorization', [])
-        if forwarded_authorization and len(forwarded_authorization) > 7:
-            request_token = forwarded_authorization[7:]
-        else:
-            request_token = request.headers.get('Authorization', [])[7:]
-        if request_token in current_app.config.get('BOT_TOKENS', []):
-            return "bot"
-        elif int(request.headers.get("X-api-uid", 0)) == 1:
-            return "anonymous"
-        else:
-            return "default"
+    scopes = ['api']
+    rate_limit = [100, 60 * 60 * 24]
+    decorators = [advertise('scopes', 'rate_limit')]
+    handler = {
+        'default': 'SOLR_SERVICE_BIGQUERY_HANDLER',
+        'default_embedded_bigquery': 'SOLR_SERVICE_BIGQUERY_HANDLER',
+        'bot': 'BOT_SOLR_SERVICE_BIGQUERY_HANDLER',
+        'bot_embedded_bigquery': 'BOT_SOLR_SERVICE_BIGQUERY_HANDLER',
+        'anonymous': 'ANONYMOUS_SOLR_SERVICE_BIGQUERY_HANDLER',
+        'anonymous_embedded_bigquery': 'ANONYMOUS_SOLR_SERVICE_BIGQUERY_HANDLER',
+    }
 
     def post(self):
-        handler_class = self.get_handler_class()
-        payload = request.form.to_dict(flat=False)
-        payload.update(request.args.to_dict(flat=False))
+        query = request.form.to_dict(flat=False)
+        query.update(request.args.to_dict(flat=False))
         if request.is_json:
-            payload.update(request.json)
-
-        query, headers = self.cleanup_solr_request(payload)
-        files = self.check_for_embedded_bigquery(query, request, headers, handler_class=handler_class)
-
-        if files and len(files) > 0:
-            try:
-                current_user_id = current_user.get_id()
-            except:
-                # If solr service is not shipped with adsws, this will fail and it is ok
-                current_user_id = request.headers.get("X-api-uid", None)
-            current_app.logger.info("Dispatching 'POST' request to endpoint '{}' for user '{}'".format(current_app.config[self.handler[handler_class]], current_user_id or "anonymous"))
-            r = requests.post(
-                current_app.config[self.handler[handler_class]],
-                params=query,
-                headers=headers,
-                files=files,
-                cookies=SolrInterface.set_cookies(request),
-            )
-            current_app.logger.info("Received response from endpoint '{}' with status code '{}'".format(current_app.config[self.handler[handler_class]], r.status_code))
-        else:
-            message = "Malformed request"
-            current_app.logger.error(message)
-            return json.dumps({'error': message}), 400
-        return r.text, r.status_code, r.headers
+            query.update(request.json)
+        return self._forward(query)
 
 
-def _safe_int(val, default=0):
+def _page_int(value, default):
+    number = _safe_int(value, default)
+    if number < 0:
+        raise BadRequest()
+    return number
+
+
+def _safe_int(val, default):
     if isinstance(val, (list, tuple)):
         val = val[0]
     try:
         return int(val)
     except (ValueError, TypeError):
         return default
-
-
-class ClosingTuple(tuple):
-    """The sole raison d'etre of this class is to accommodate
-    Flask which wants to call close() on anything inside
-    request.files; and to allow requests to use files
-    as (name, fileobj, mimetype)"""
-    def close(self):
-        for x in self:
-            if hasattr(x, 'close'):
-                x.close()
-
